@@ -1,0 +1,526 @@
+'use strict';
+/* ビリヤード配置撮影 PWA */
+const APP_VERSION = '1.0.0';
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+const D2R = Math.PI / 180;
+
+/* ================= 設定 ================= */
+const PRESETS = {
+  standard: { topW: 40, botW: 90, topY: 20, botY: 80 },
+  high:     { topW: 58, botW: 94, topY: 16, botY: 78 },
+  far:      { topW: 28, botW: 82, topY: 24, botY: 76 },
+};
+const DEFAULTS = {
+  endpoint: 'http://localhost:8000/api/upload',
+  color: '#00e5ff',
+  width: 2,
+  show: { frame: true, center: true, level: true, grid: false },
+  guide: { preset: 'standard', ...PRESETS.standard },
+  useTakePhoto: true,
+};
+function loadState() {
+  try {
+    const s = JSON.parse(localStorage.getItem('bc.settings') || '{}');
+    return {
+      ...DEFAULTS, ...s,
+      show: { ...DEFAULTS.show, ...(s.show || {}) },
+      guide: { ...DEFAULTS.guide, ...(s.guide || {}) },
+    };
+  } catch { return structuredClone(DEFAULTS); }
+}
+const state = loadState();
+const saveState = () => localStorage.setItem('bc.settings', JSON.stringify(state));
+
+/* ================= IndexedDB ================= */
+const STORE = 'shots';
+const dbp = new Promise((res, rej) => {
+  const r = indexedDB.open('billiard-capture', 1);
+  r.onupgradeneeded = () => {
+    const s = r.result.createObjectStore(STORE, { keyPath: 'id', autoIncrement: true });
+    s.createIndex('capturedAt', 'capturedAt');
+    s.createIndex('status', 'status');
+  };
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+async function tx(mode, fn) {
+  const db = await dbp;
+  return new Promise((res, rej) => {
+    const t = db.transaction(STORE, mode);
+    let out;
+    const rq = fn(t.objectStore(STORE));
+    if (rq) rq.onsuccess = () => (out = rq.result);
+    t.oncomplete = () => res(out);
+    t.onerror = t.onabort = () => rej(t.error);
+  });
+}
+const dbAdd = (r) => tx('readwrite', (s) => s.add(r));
+const dbPut = (r) => tx('readwrite', (s) => s.put(r));
+const dbAll = () => tx('readonly', (s) => s.getAll());
+const dbDel = (id) => tx('readwrite', (s) => s.delete(id));
+
+/* ================= UI 共通 ================= */
+let toastTimer;
+function toast(msg, ms = 2500) {
+  const t = $('#toast');
+  t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
+}
+function switchView(name) {
+  $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + name));
+  $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
+  if (name === 'camera') { startCamera(); layoutOverlay(); } else stopCamera();
+  if (name === 'list') renderList();
+}
+$$('#tabs button').forEach((b) => b.addEventListener('click', () => switchView(b.dataset.view)));
+
+/* ================= ガイド描画 ================= */
+const NS = 'http://www.w3.org/2000/svg';
+function svgEl(name, attrs) {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+/** 手前(t=0)→奥(t=1) の台上の奥行き位置 t に対する画面上の幅・Y（透視を考慮） */
+function atDepth(t) {
+  const g = state.guide;
+  const w = 1 / ((1 - t) / g.botW + t / g.topW);          // 幅は距離に反比例
+  const dw = g.topW - g.botW;
+  const y = Math.abs(dw) < 1e-6 ? g.botY + (g.topY - g.botY) * t
+                                : g.botY + ((w - g.botW) / dw) * (g.topY - g.botY);
+  return { w, y };
+}
+function guideCorners() {
+  const g = state.guide;
+  return {
+    farLeft:   { x: 50 - g.topW / 2, y: g.topY }, farRight:  { x: 50 + g.topW / 2, y: g.topY },
+    nearRight: { x: 50 + g.botW / 2, y: g.botY }, nearLeft:  { x: 50 - g.botW / 2, y: g.botY },
+  };
+}
+function drawGuide() {
+  const svg = $('#guide');
+  svg.replaceChildren();
+  const c = state.color, sw = state.width;
+  const base = { stroke: c, 'stroke-width': sw, fill: 'none', 'stroke-linejoin': 'round' };
+  const sz = $('#overlay').getBoundingClientRect();
+  const asp = sz.height ? sz.width / sz.height : 0.75;   // 円を真円に見せる補正
+
+  if (state.show.grid) {
+    const gl = { stroke: '#fff', 'stroke-width': 1, opacity: 0.3 };
+    for (const p of [33.333, 66.667]) {
+      svg.append(svgEl('line', { x1: p, y1: 0, x2: p, y2: 100, ...gl }));
+      svg.append(svgEl('line', { x1: 0, y1: p, x2: 100, y2: p, ...gl }));
+    }
+  }
+  if (state.show.frame) {
+    const k = guideCorners();
+    const pts = [k.farLeft, k.farRight, k.nearRight, k.nearLeft].map((p) => `${p.x},${p.y}`).join(' ');
+    svg.append(svgEl('polygon', { points: pts, ...base }));
+    for (const p of Object.values(k)) {                    // 四隅の合わせ目印
+      svg.append(svgEl('ellipse', { cx: p.x, cy: p.y, rx: 1.2, ry: 1.2 * asp, ...base }));
+    }
+  }
+  if (state.show.center) {
+    const g = state.guide, ext = 3;
+    svg.append(svgEl('line', { x1: 50, y1: g.topY - ext, x2: 50, y2: g.botY + ext, ...base }));  // 長辺方向
+    for (const [t, dash] of [[0.5, ''], [0.25, '4 4'], [0.75, '4 4']]) {                       // 短辺方向
+      const { w, y } = atDepth(t);
+      svg.append(svgEl('line', { x1: 50 - w / 2, y1: y, x2: 50 + w / 2, y2: y, ...base, 'stroke-dasharray': dash }));
+      svg.append(svgEl('ellipse', { cx: 50, cy: y, rx: 0.9, ry: 0.9 * asp, fill: c, stroke: 'none' }));
+    }
+  }
+  // トグル・スライダ表示の同期
+  $$('.tog').forEach((b) => b.classList.toggle('on', !!state.show[b.dataset.tog]));
+  $('#horizon').classList.toggle('hidden', !state.show.level);
+  $('#horizonRef').classList.toggle('hidden', !state.show.level);
+  $('#hud').classList.toggle('hidden', !state.show.level);
+}
+/** video の実表示領域（レターボックス除く）にオーバーレイを合わせる */
+function layoutOverlay() {
+  const v = $('#video'), st = $('#stage').getBoundingClientRect(), o = $('#overlay');
+  let w = st.width, h = st.height, x = 0, y = 0;
+  if (v.videoWidth && v.videoHeight) {
+    const va = v.videoWidth / v.videoHeight;
+    if (st.width / st.height > va) { w = st.height * va; x = (st.width - w) / 2; }
+    else { h = st.width / va; y = (st.height - h) / 2; }
+  }
+  Object.assign(o.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
+  drawGuide();
+}
+window.addEventListener('resize', layoutOverlay);
+$('#video').addEventListener('loadedmetadata', layoutOverlay);
+
+/* ガイド設定 UI */
+function syncSheet() {
+  const g = state.guide;
+  $('#preset').value = g.preset;
+  $('#gColor').value = state.color;
+  $('#gWidth').value = state.width; $('#gWidthV').textContent = state.width;
+  for (const k of ['topW', 'botW', 'topY', 'botY']) { $('#' + k).value = g[k]; $('#' + k + 'V').textContent = g[k]; }
+  $('#useTakePhoto').checked = state.useTakePhoto;
+}
+$$('.tog').forEach((b) => b.addEventListener('click', () => {
+  state.show[b.dataset.tog] = !state.show[b.dataset.tog]; saveState(); drawGuide();
+}));
+$('#btnSheet').addEventListener('click', () => { syncSheet(); $('#sheet').classList.remove('hidden'); });
+$('#btnSheetClose').addEventListener('click', () => $('#sheet').classList.add('hidden'));
+$('#preset').addEventListener('change', (e) => {
+  const p = e.target.value;
+  state.guide = { preset: p, ...(PRESETS[p] || state.guide) };
+  saveState(); syncSheet(); drawGuide();
+});
+for (const k of ['topW', 'botW', 'topY', 'botY']) {
+  $('#' + k).addEventListener('input', (e) => {
+    state.guide[k] = +e.target.value; state.guide.preset = 'custom';
+    $('#preset').value = 'custom'; $('#' + k + 'V').textContent = e.target.value;
+    saveState(); drawGuide();
+  });
+}
+$('#gColor').addEventListener('input', (e) => { state.color = e.target.value; saveState(); drawGuide(); });
+$('#gWidth').addEventListener('input', (e) => { state.width = +e.target.value; $('#gWidthV').textContent = e.target.value; saveState(); drawGuide(); });
+$('#useTakePhoto').addEventListener('change', (e) => { state.useTakePhoto = e.target.checked; saveState(); });
+
+/* ================= 傾きセンサー（水準器） ================= */
+let orient = null;           // 最新の傾き情報
+let orientTimer = null;
+function onOrient(e) {
+  if (e.beta == null || e.gamma == null) return;
+  const b = e.beta * D2R, g = e.gamma * D2R;
+  // 端末座標系での「真上」ベクトル
+  const ux = -Math.cos(b) * Math.sin(g), uy = Math.sin(b), uz = Math.cos(b) * Math.cos(g);
+  const reliable = Math.hypot(ux, uy) > 0.25;                 // ほぼ水平置きだと不安定
+  const roll = reliable ? -Math.atan2(ux, uy) / D2R : null;   // +: 時計回りに傾いている
+  const pitch = Math.asin(Math.max(-1, Math.min(1, uz))) / D2R; // 俯角（真下=90°）
+  orient = { roll, pitch, alpha: e.alpha, beta: e.beta, gamma: e.gamma, t: Date.now() };
+  updateLevelUI();
+}
+function updateLevelUI() {
+  const hz = $('#horizon'), hud = $('#hud');
+  hz.className = hz.className.replace(/\b(ok|warn|bad|none)\b/g, '').trim();
+  hud.className = hud.className.replace(/\b(ok|warn|bad)\b/g, '').trim();
+  if (!orient || orient.roll == null) {
+    hz.classList.add('none'); hz.style.transform = '';
+    $('#hudRoll').textContent = orient ? '傾き: 立てて構えてください' : '傾き: センサー無効';
+    $('#hudPitch').textContent = '';
+    return;
+  }
+  const a = Math.abs(orient.roll);
+  const cls = a < 1 ? 'ok' : a < 3 ? 'warn' : 'bad';
+  hz.classList.add(cls); hud.classList.add(cls);
+  hz.style.transform = `rotate(${-orient.roll}deg)`;          // 実際の水平線の見え方
+  $('#hudRoll').textContent = `傾き ${orient.roll >= 0 ? '+' : ''}${orient.roll.toFixed(1)}°${a < 1 ? ' ✓' : ''}`;
+  $('#hudPitch').textContent = `俯角 ${orient.pitch.toFixed(0)}°`;
+}
+function initOrientation() {
+  const DOE = window.DeviceOrientationEvent;
+  if (!DOE) { updateLevelUI(); return; }
+  if (typeof DOE.requestPermission === 'function') {          // iOS 13+
+    $('#btnSensor').classList.remove('hidden');
+    $('#btnSensor').addEventListener('click', async () => {
+      try {
+        const r = await DOE.requestPermission();
+        if (r === 'granted') { window.addEventListener('deviceorientation', onOrient); $('#btnSensor').classList.add('hidden'); }
+        else toast('傾きセンサーが許可されませんでした');
+      } catch (e) { toast('センサー許可に失敗: ' + e.message); }
+    });
+  } else {
+    window.addEventListener('deviceorientation', onOrient);
+  }
+  updateLevelUI();
+}
+
+/* ================= カメラ ================= */
+let stream = null, imageCapture = null;
+function camMsg(msg) {
+  const m = $('#camMsg');
+  m.textContent = msg || ''; m.classList.toggle('hidden', !msg);
+}
+async function startCamera() {
+  if (stream) return;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    camMsg('この環境ではライブカメラを使えません（HTTPS必須）。左下の「標準カメラ」で撮影できます。');
+    return;
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 3072 } },
+    });
+    const v = $('#video');
+    v.srcObject = stream;
+    await v.play().catch(() => {});
+    const track = stream.getVideoTracks()[0];
+    imageCapture = ('ImageCapture' in window) ? new ImageCapture(track) : null;
+    camMsg('');
+  } catch (e) {
+    stream = null;
+    camMsg(`カメラを起動できません（${e.name}）。権限を確認するか、左下の「標準カメラ」を使ってください。`);
+  }
+}
+function stopCamera() {
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = null; imageCapture = null;
+  $('#video').srcObject = null;
+}
+document.addEventListener('visibilitychange', () => {
+  if (!$('#view-camera').classList.contains('active')) return;
+  document.hidden ? stopCamera() : startCamera();
+});
+
+async function grabFrame() {
+  const v = $('#video');
+  // 1) ImageCapture.takePhoto（センサー最大解像度）
+  if (state.useTakePhoto && imageCapture) {
+    try {
+      let opts;
+      try {
+        const caps = await imageCapture.getPhotoCapabilities();
+        if (caps.imageWidth?.max && caps.imageHeight?.max) opts = { imageWidth: caps.imageWidth.max, imageHeight: caps.imageHeight.max };
+      } catch {}
+      const blob = await imageCapture.takePhoto(opts);
+      return { blob, method: 'takePhoto' };
+    } catch (e) { console.warn('takePhoto failed, fallback to canvas', e); }
+  }
+  // 2) video フレームを canvas に描画
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0);
+  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.95));
+  return { blob, method: 'canvas' };
+}
+async function onShutter() {
+  if (!stream) { toast('カメラが起動していません'); return; }
+  $('#flash').classList.remove('on'); void $('#flash').offsetWidth; $('#flash').classList.add('on');
+  navigator.vibrate?.(30);
+  const snap = orient ? { ...orient } : null;                  // シャッター瞬間の傾きを固定
+  try {
+    const { blob, method } = await grabFrame();
+    if (!blob) throw new Error('画像を取得できませんでした');
+    await saveShot(blob, { method, orientation: snap });
+  } catch (e) { toast('撮影失敗: ' + e.message, 4000); }
+}
+$('#btnShutter').addEventListener('click', onShutter);
+$('#fileInput').addEventListener('change', async (e) => {
+  for (const f of e.target.files) await saveShot(f, { method: 'file-input', orientation: orient ? { ...orient } : null });
+  e.target.value = '';
+});
+
+/* ================= 保存 ================= */
+async function makeThumb(blob) {
+  let bmp;
+  try { bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }); }
+  catch { bmp = await createImageBitmap(blob); }
+  const s = Math.min(1, 320 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  const out = { width: bmp.width, height: bmp.height };
+  bmp.close?.();
+  out.thumb = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.7));
+  return out;
+}
+async function saveShot(blob, { method, orientation }) {
+  const th = await makeThumb(blob).catch(() => ({ thumb: null, width: null, height: null }));
+  const tags = $('#tags').value.split(/[,、]/).map((s) => s.trim()).filter(Boolean);
+  const g = state.guide;
+  const rec = {
+    uuid: crypto.randomUUID?.() || String(Date.now()) + Math.random().toString(16).slice(2),
+    capturedAt: new Date().toISOString(),
+    blob, thumb: th.thumb,
+    frame: { width: th.width, height: th.height },
+    orientation: orientation || null,
+    guide: {                       // 画像サイズに対する割合(0-1)。台の四隅の目安（preset/調整後）
+      preset: g.preset,
+      corners: Object.fromEntries(Object.entries(guideCorners()).map(([k, p]) => [k, { x: +(p.x / 100).toFixed(4), y: +(p.y / 100).toFixed(4) }])),
+      note: 'x,y は撮影プレビュー表示領域に対する割合。takePhoto時はプレビューと画角が異なる場合あり',
+    },
+    note: $('#note').value.trim(),
+    tags, method,
+    status: 'pending', error: null, sentAt: null,
+    userAgent: navigator.userAgent, appVersion: APP_VERSION,
+  };
+  await dbAdd(rec);
+  await updateBadge();
+  toast(`保存しました（${(blob.size / 1048576).toFixed(1)}MB・${method}）`);
+}
+async function updateBadge() {
+  const n = (await dbAll()).filter((r) => r.status !== 'sent').length;
+  const b = $('#badge');
+  b.textContent = n; b.classList.toggle('hidden', n === 0);
+}
+
+/* ================= 一覧 ================= */
+const selected = new Set();
+let urls = [];
+const STATUS_LABEL = { pending: '未送信', sent: '送信済', error: 'エラー', sending: '送信中' };
+const fmtDate = (iso) => new Date(iso).toLocaleString('ja-JP', { hour12: false });
+
+async function renderList() {
+  urls.forEach(URL.revokeObjectURL); urls = [];
+  const all = (await dbAll()).sort((a, b) => b.id - a.id);
+  const ul = $('#items');
+  ul.replaceChildren();
+  const cnt = (s) => all.filter((r) => r.status === s).length;
+  $('#listSummary').textContent = all.length
+    ? `全${all.length}件（未送信 ${cnt('pending')} / エラー ${cnt('error')} / 送信済 ${cnt('sent')}）`
+    : 'まだ撮影データがありません。';
+  for (const r of all) {
+    const li = document.createElement('li');
+    const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: selected.has(r.id) });
+    cb.addEventListener('change', () => (cb.checked ? selected.add(r.id) : selected.delete(r.id)));
+    const img = document.createElement('img');
+    const tu = URL.createObjectURL(r.thumb || r.blob); urls.push(tu); img.src = tu;
+    img.addEventListener('click', () => {
+      const fu = URL.createObjectURL(r.blob); urls.push(fu);
+      $('#lbImg').src = fu; $('#lightbox').classList.remove('hidden');
+    });
+    const m = document.createElement('div'); m.className = 'meta';
+    const t = document.createElement('div'); t.className = 't';
+    t.append(fmtDate(r.capturedAt));
+    const bd = document.createElement('span'); bd.className = 'badge ' + r.status; bd.textContent = STATUS_LABEL[r.status] || r.status;
+    t.append(bd);
+    const n = Object.assign(document.createElement('div'), { className: 'n', textContent: r.note || '（メモなし）' });
+    const roll = r.orientation?.roll;
+    const s = Object.assign(document.createElement('div'), {
+      className: 's',
+      textContent: [
+        r.tags?.length ? '#' + r.tags.join(' #') : '',
+        `${(r.blob.size / 1048576).toFixed(1)}MB`,
+        r.frame?.width ? `${r.frame.width}×${r.frame.height}` : '',
+        roll != null ? `傾き${roll.toFixed(1)}°` : '',
+      ].filter(Boolean).join(' / '),
+    });
+    m.append(t, n, s);
+    if (r.error) m.append(Object.assign(document.createElement('div'), { className: 's', textContent: '⚠ ' + r.error, style: 'color:var(--bad)' }));
+    const acts = document.createElement('div'); acts.className = 'acts';
+    const bSend = mkBtn(r.status === 'pending' ? '送信' : '再送', 'primary', async () => { await sendRecords([r.id]); });
+    const bMemo = mkBtn('メモ編集', '', async () => {
+      const v = prompt('メモ', r.note || ''); if (v === null) return;
+      const tg = prompt('タグ（カンマ区切り）', (r.tags || []).join(',')); if (tg === null) return;
+      r.note = v.trim(); r.tags = tg.split(/[,、]/).map((x) => x.trim()).filter(Boolean);
+      await dbPut(r); renderList();
+    });
+    const bDel = mkBtn('削除', 'danger', async () => {
+      if (!confirm('この画像を削除しますか？')) return;
+      await dbDel(r.id); selected.delete(r.id); renderList(); updateBadge();
+    });
+    acts.append(bSend, bMemo, bDel); m.append(acts);
+    li.append(cb, img, m); ul.append(li);
+  }
+}
+function mkBtn(label, cls, fn) {
+  const b = document.createElement('button'); b.type = 'button'; b.textContent = label;
+  if (cls) b.className = cls; b.addEventListener('click', fn); return b;
+}
+$('#lightbox').addEventListener('click', () => $('#lightbox').classList.add('hidden'));
+$('#btnSelAll').addEventListener('click', async () => {
+  const all = await dbAll();
+  if (selected.size === all.length) selected.clear(); else all.forEach((r) => selected.add(r.id));
+  renderList();
+});
+$('#btnSendSel').addEventListener('click', () => {
+  if (!selected.size) return toast('送信する画像を選択してください');
+  sendRecords([...selected]);
+});
+$('#btnSendAll').addEventListener('click', async () => {
+  const ids = (await dbAll()).filter((r) => r.status === 'pending' || r.status === 'error').sort((a, b) => a.id - b.id).map((r) => r.id);
+  if (!ids.length) return toast('未送信の画像はありません');
+  sendRecords(ids);
+});
+$('#btnDelSel').addEventListener('click', async () => {
+  if (!selected.size) return toast('削除する画像を選択してください');
+  if (!confirm(`選択した ${selected.size} 件を削除しますか？（未送信を含む場合、元に戻せません）`)) return;
+  for (const id of selected) await dbDel(id);
+  selected.clear(); renderList(); updateBadge();
+});
+$('#btnDelSent').addEventListener('click', async () => {
+  const sent = (await dbAll()).filter((r) => r.status === 'sent');
+  if (!sent.length) return toast('送信済みデータはありません');
+  if (!confirm(`送信済み ${sent.length} 件を削除しますか？`)) return;
+  for (const r of sent) { await dbDel(r.id); selected.delete(r.id); }
+  renderList(); updateBadge();
+});
+
+/* ================= 送信 ================= */
+function explainError(e) {
+  if (e.name === 'AbortError') return 'タイムアウト（サーバーに届きません）';
+  if (e instanceof TypeError) {
+    const mixed = location.protocol === 'https:' && /^http:\/\//i.test(state.endpoint) && !/^http:\/\/(localhost|127\.0\.0\.1)/i.test(state.endpoint);
+    return mixed
+      ? 'Mixed Content でブロックされた可能性（https→http）。サーバーをHTTPS化するか設定タブの注意書きを参照'
+      : '接続失敗：サーバー未起動/URL誤り/CORS未許可/同一Wi-Fiでない 等';
+  }
+  return e.message;
+}
+function metadataOf(r) {
+  const { id, uuid, capturedAt, orientation, guide, note, tags, frame, method, userAgent, appVersion } = r;
+  return { id, uuid, capturedAt, orientation, guide, note, tags, frame, method, userAgent, appVersion, mime: r.blob.type, size: r.blob.size, sentAt: new Date().toISOString() };
+}
+let sending = false;
+async function sendRecords(ids) {
+  if (sending) return toast('送信中です');
+  if (!state.endpoint) return toast('設定タブで送信先URLを入力してください');
+  sending = true;
+  let ok = 0, ng = 0;
+  try {
+    const all = await dbAll();
+    const targets = ids.map((id) => all.find((r) => r.id === id)).filter(Boolean);
+    for (const [i, r] of targets.entries()) {
+      toast(`送信中 ${i + 1}/${targets.length}…`, 60000);
+      r.status = 'sending'; await dbPut(r);
+      const ext = (r.blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+      const fd = new FormData();
+      fd.append('image', r.blob, `${r.capturedAt.replace(/[:.]/g, '-')}.${ext}`);
+      fd.append('metadata', JSON.stringify(metadataOf(r)));
+      const ctrl = new AbortController();
+      const to = setTimeout(() => ctrl.abort(), 90000);
+      try {
+        const res = await fetch(state.endpoint, { method: 'POST', body: fd, mode: 'cors', signal: ctrl.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+        r.status = 'sent'; r.sentAt = new Date().toISOString(); r.error = null; ok++;
+      } catch (e) {
+        r.status = 'error'; r.error = explainError(e); ng++;
+      } finally { clearTimeout(to); await dbPut(r); }
+    }
+  } finally { sending = false; }
+  toast(`送信完了: 成功 ${ok} / 失敗 ${ng}`, 4000);
+  renderList(); updateBadge();
+}
+
+/* ================= 設定タブ ================= */
+$('#endpoint').value = state.endpoint;
+$('#btnSaveEp').addEventListener('click', () => {
+  state.endpoint = $('#endpoint').value.trim(); saveState(); toast('送信先を保存しました');
+});
+$('#btnTestEp').addEventListener('click', async () => {
+  const out = $('#epResult'), raw = $('#endpoint').value.trim();
+  out.textContent = '接続テスト中…';
+  try {
+    const u = new URL(raw);
+    u.pathname = u.pathname.replace(/[^/]*$/, 'health');
+    const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 8000);
+    const res = await fetch(u, { mode: 'cors', signal: ctrl.signal }); clearTimeout(to);
+    out.textContent = res.ok ? `✅ OK (${u})` : `⚠ HTTP ${res.status} (${u})`;
+  } catch (e) {
+    state.endpoint = raw; out.textContent = '❌ ' + explainError(e);
+  }
+});
+$('#appInfo').textContent = `v${APP_VERSION} / ${location.origin}${location.pathname}`;
+$('#btnUpdate').addEventListener('click', async () => {
+  const reg = await navigator.serviceWorker?.getRegistration();
+  if (!reg) return toast('Service Worker 未登録です');
+  await reg.update();
+  const keys = await caches.keys(); await Promise.all(keys.map((k) => caches.delete(k)));
+  toast('キャッシュを削除しました。再読み込みします'); setTimeout(() => location.reload(), 800);
+});
+
+/* ================= 起動 ================= */
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch((e) => console.warn('SW登録失敗', e));
+}
+navigator.storage?.persist?.();          // 端末側でデータが勝手に消されにくくする要求
+initOrientation();
+drawGuide(); syncSheet(); updateBadge();
+startCamera();

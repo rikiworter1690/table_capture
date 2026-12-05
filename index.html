@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="配置撮影">
+<title>ビリヤード配置撮影</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ============ カメラ ============ -->
+<main id="view-camera" class="view active">
+  <div id="stage">
+    <video id="video" autoplay playsinline muted></video>
+    <div id="overlay">
+      <svg id="guide" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
+      <div id="horizonRef"></div>
+      <div id="horizon"></div>
+    </div>
+    <div id="hud">
+      <span id="hudRoll">傾き: --</span>
+      <span id="hudPitch"></span>
+    </div>
+    <button id="btnSensor" class="chip hidden" type="button">傾きセンサーを許可</button>
+    <div id="camMsg" class="hidden"></div>
+    <div id="flash"></div>
+  </div>
+
+  <div id="camControls">
+    <div class="quick">
+      <button class="tog" data-tog="frame"  type="button">枠</button>
+      <button class="tog" data-tog="center" type="button">中心線</button>
+      <button class="tog" data-tog="level"  type="button">水平</button>
+      <button class="tog" data-tog="grid"   type="button">グリッド</button>
+    </div>
+    <div class="shutterRow">
+      <label class="side" id="btnFile" title="ファイル/標準カメラで撮影">
+        📁<span>標準カメラ</span>
+        <input id="fileInput" type="file" accept="image/*" capture="environment" multiple hidden>
+      </label>
+      <button id="btnShutter" type="button" aria-label="撮影"></button>
+      <button id="btnSheet" class="side" type="button">⚙<span>ガイド設定</span></button>
+    </div>
+    <div class="memoRow">
+      <input id="note" type="text" placeholder="メモ（例: 9ball 配置A）" autocomplete="off">
+      <input id="tags" type="text" placeholder="タグ（カンマ区切り）" autocomplete="off">
+    </div>
+  </div>
+
+  <section id="sheet" class="sheet hidden">
+    <header><strong>ガイド設定</strong><button id="btnSheetClose" type="button">閉じる</button></header>
+    <div class="grid2">
+      <label>プリセット
+        <select id="preset">
+          <option value="standard">標準（添付画像風）</option>
+          <option value="high">高め・俯瞰気味</option>
+          <option value="far">遠め・低め</option>
+          <option value="custom">カスタム</option>
+        </select>
+      </label>
+      <label>ガイド色 <input id="gColor" type="color"></label>
+      <label>線の太さ <span id="gWidthV"></span>
+        <input id="gWidth" type="range" min="1" max="6" step="0.5"></label>
+      <label>奥の幅 <span id="topWV"></span>
+        <input id="topW" type="range" min="10" max="100" step="0.5"></label>
+      <label>手前の幅 <span id="botWV"></span>
+        <input id="botW" type="range" min="30" max="120" step="0.5"></label>
+      <label>奥の位置(上) <span id="topYV"></span>
+        <input id="topY" type="range" min="2" max="60" step="0.5"></label>
+      <label>手前の位置(下) <span id="botYV"></span>
+        <input id="botY" type="range" min="40" max="98" step="0.5"></label>
+    </div>
+    <label class="check"><input id="useTakePhoto" type="checkbox"> 高解像度撮影（ImageCapture.takePhoto）を使う</label>
+    <p class="hint">台の四隅（クッション内側）に枠を合わせて撮影すると、後で座標化しやすくなります。枠の位置は metadata に保存されます。</p>
+  </section>
+</main>
+
+<!-- ============ 一覧 ============ -->
+<main id="view-list" class="view">
+  <div class="toolbar">
+    <button id="btnSelAll"  type="button">全選択/解除</button>
+    <button id="btnSendSel" type="button" class="primary">選択を送信</button>
+    <button id="btnSendAll" type="button" class="primary">未送信をまとめて送信</button>
+    <button id="btnDelSel"  type="button" class="danger">選択を削除</button>
+    <button id="btnDelSent" type="button" class="danger">送信済みを削除</button>
+  </div>
+  <p id="listSummary" class="hint"></p>
+  <ul id="items"></ul>
+</main>
+
+<!-- ============ 設定 ============ -->
+<main id="view-settings" class="view">
+  <h2>送信先</h2>
+  <label>アップロードURL
+    <input id="endpoint" type="url" inputmode="url" placeholder="http://192.168.0.10:8000/api/upload" autocomplete="off">
+  </label>
+  <div class="row">
+    <button id="btnSaveEp" type="button" class="primary">保存</button>
+    <button id="btnTestEp" type="button">接続テスト</button>
+  </div>
+  <p id="epResult" class="hint"></p>
+
+  <div class="note">
+    <h3>⚠ GitHub Pages（https）→ 自宅サーバー（http）の注意</h3>
+    <ul>
+      <li><b>Mixed Content</b>：https のページから <code>http://192.168.x.x</code> へのPOSTは、多くのブラウザでブロックされます。<code>http://localhost</code> / <code>http://127.0.0.1</code> は Chrome 系では例外的に許可されます（スマホ自身で動くサーバーの場合のみ）。</li>
+      <li><b>対策</b>：サーバーを HTTPS 化（mkcert 等）して <code>https://192.168.x.x:8000/api/upload</code> を指定／Tailscale 等の https 名を使う、が確実です。</li>
+      <li><b>CORS</b>：サーバー側で許可が必要です（<code>server_sample.py</code> は対応済み）。</li>
+      <li><b>プライベートネットワーク</b>：Chrome は公開サイトからLANへのアクセス時に許可ダイアログや事前確認（Private Network Access）を出す場合があります。</li>
+      <li>詳細は README.md を参照してください。</li>
+    </ul>
+  </div>
+
+  <h2>アプリ</h2>
+  <p class="hint" id="appInfo"></p>
+  <div class="row">
+    <button id="btnUpdate" type="button">更新を確認（キャッシュ再取得）</button>
+  </div>
+</main>
+
+<nav id="tabs">
+  <button data-view="camera"   class="active" type="button">📷<span>カメラ</span></button>
+  <button data-view="list"     type="button">🗂<span>一覧<b id="badge" class="hidden"></b></span></button>
+  <button data-view="settings" type="button">⚙<span>設定</span></button>
+</nav>
+
+<div id="lightbox" class="hidden"><img id="lbImg" alt=""></div>
+<div id="toast" class="hidden"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
