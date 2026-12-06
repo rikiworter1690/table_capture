@@ -99,6 +99,30 @@
 <!-- ============ 設定 ============ -->
 <main id="view-settings" class="view">
   <h2>送信先</h2>
+  <label>保存先の種類
+    <select id="dest">
+      <option value="drive">Googleドライブ（専用フォルダ「ビリヤード配置」）</option>
+      <option value="server">ローカルPythonサーバー</option>
+    </select>
+  </label>
+
+  <div id="driveSettings">
+    <label>OAuth クライアントID
+      <input id="driveClientId" type="text" placeholder="xxxxxxxx.apps.googleusercontent.com" autocomplete="off" spellcheck="false">
+    </label>
+    <div class="row">
+      <button id="btnDriveLogin" type="button" class="primary">Googleにログインして接続テスト</button>
+    </div>
+    <p id="driveResult" class="hint"></p>
+    <p class="hint">
+      初回のみ Google Cloud でクライアントIDの作成が必要です（README の「Googleドライブ連携の設定」を参照）。
+      ログインは約1時間で切れるため、送信時に再度ログイン画面が出ることがあります。
+      撮影はオフラインでもでき、電波のある所で一覧タブから送信してください。
+      アプリが作成した専用フォルダ内のファイルだけを操作します（他のDriveファイルは見えません）。
+    </p>
+  </div>
+
+  <div id="serverSettings">
   <label>アップロードURL
     <input id="endpoint" type="url" inputmode="url" placeholder="http://192.168.0.10:8000/api/upload" autocomplete="off">
   </label>
@@ -118,6 +142,7 @@
       <li>詳細は README.md を参照してください。</li>
     </ul>
   </div>
+  </div><!-- /serverSettings -->
 
   <h2>アプリ</h2>
   <p class="hint" id="appInfo"></p>

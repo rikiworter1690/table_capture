@@ -1,6 +1,6 @@
 'use strict';
 /* ビリヤード配置撮影 PWA */
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const D2R = Math.PI / 180;
@@ -12,6 +12,9 @@ const PRESETS = {
   far:      { topW: 28, botW: 82, topY: 24, botY: 76 },
 };
 const DEFAULTS = {
+  dest: 'drive',                 // 'drive' | 'server'
+  driveClientId: '',
+  driveFolderId: '',
   endpoint: 'http://localhost:8000/api/upload',
   color: '#00e5ff',
   width: 2,
@@ -445,7 +448,8 @@ $('#btnDelSent').addEventListener('click', async () => {
 
 /* ================= 送信 ================= */
 function explainError(e) {
-  if (e.name === 'AbortError') return 'タイムアウト（サーバーに届きません）';
+  if (e.name === 'AbortError') return 'タイムアウト（送信先に届きません）';
+  if (e instanceof TypeError && state.dest === 'drive') return 'Googleに接続できません（オフラインの可能性）。電波の良い所で再送してください';
   if (e instanceof TypeError) {
     const mixed = location.protocol === 'https:' && /^http:\/\//i.test(state.endpoint) && !/^http:\/\/(localhost|127\.0\.0\.1)/i.test(state.endpoint);
     return mixed
@@ -458,38 +462,165 @@ function metadataOf(r) {
   const { id, uuid, capturedAt, orientation, guide, note, tags, frame, method, userAgent, appVersion } = r;
   return { id, uuid, capturedAt, orientation, guide, note, tags, frame, method, userAgent, appVersion, mime: r.blob.type, size: r.blob.size, sentAt: new Date().toISOString() };
 }
+const extOf = (r) => (r.blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+
+/* ---------- 送信先A: ローカルPythonサーバー ---------- */
+async function sendToServer(r, signal) {
+  const fd = new FormData();
+  fd.append('image', r.blob, `${r.capturedAt.replace(/[:.]/g, '-')}.${extOf(r)}`);
+  fd.append('metadata', JSON.stringify(metadataOf(r)));
+  const res = await fetch(state.endpoint, { method: 'POST', body: fd, mode: 'cors', signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+}
+
+/* ---------- 送信先B: Google Drive（専用フォルダを自動作成） ---------- */
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';   // アプリが作成したファイルのみ操作可能
+const DRIVE_FOLDER_NAME = 'ビリヤード配置';
+const DRIVE_API = 'https://www.googleapis.com/drive/v3';
+const DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+let gisPromise = null, accessToken = null, tokenExp = 0;
+
+function loadGIS() {
+  if (window.google?.accounts?.oauth2) return Promise.resolve();
+  gisPromise ||= new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client'; s.async = true;
+    s.onload = res;
+    s.onerror = () => { gisPromise = null; rej(new TypeError('Googleログイン用スクリプトを読み込めません')); };
+    document.head.append(s);
+  });
+  return gisPromise;
+}
+/** アクセストークン取得。ユーザー操作（ボタン押下）の直後に呼ぶこと（ポップアップ制限のため） */
+async function ensureToken(force = false) {
+  if (!state.driveClientId) throw new Error('OAuthクライアントIDが未設定です（設定タブ）');
+  if (!force && accessToken && Date.now() < tokenExp - 60000) return accessToken;
+  await loadGIS();
+  return new Promise((res, rej) => {
+    const client = google.accounts.oauth2.initTokenClient({
+      client_id: state.driveClientId,
+      scope: DRIVE_SCOPE,
+      callback: (r) => {
+        if (r.error) return rej(new Error('Googleログイン失敗: ' + (r.error_description || r.error)));
+        accessToken = r.access_token; tokenExp = Date.now() + (+r.expires_in || 3600) * 1000;
+        res(accessToken);
+      },
+      error_callback: (e) => rej(new Error('Googleログインがキャンセルまたはブロックされました（' + (e.type || 'unknown') + '）')),
+    });
+    client.requestAccessToken({ prompt: '' });
+  });
+}
+async function driveFetch(url, opts = {}, retry = true) {
+  const token = await ensureToken();
+  const res = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: 'Bearer ' + token } });
+  if (res.status === 401 && retry) { accessToken = null; return driveFetch(url, opts, false); }
+  if (!res.ok) {
+    let msg = '';
+    try { msg = (await res.json()).error?.message || ''; } catch {}
+    const err = new Error(`Drive API ${res.status}${msg ? ': ' + msg : ''}`);
+    err.status = res.status; throw err;
+  }
+  return res;
+}
+const driveQ = (q, fields) => `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(fields)}&pageSize=1`;
+
+async function ensureFolder() {
+  if (state.driveFolderId) {
+    try {
+      const f = await (await driveFetch(`${DRIVE_API}/files/${state.driveFolderId}?fields=id,trashed`)).json();
+      if (!f.trashed) return state.driveFolderId;
+    } catch (e) { if (e.status !== 404) throw e; }
+    state.driveFolderId = '';
+  }
+  const found = await (await driveFetch(driveQ(`name='${DRIVE_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`, 'files(id)'))).json();
+  let id = found.files?.[0]?.id;
+  if (!id) {
+    const c = await (await driveFetch(`${DRIVE_API}/files?fields=id`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: DRIVE_FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' }),
+    })).json();
+    id = c.id;
+  }
+  state.driveFolderId = id; saveState();
+  return id;
+}
+/** 同名ファイルがあれば内容を更新（再送しても重複しない）、なければ新規作成。再開可能アップロード方式 */
+async function driveUpload(name, blob, mime, folderId, signal) {
+  const found = await (await driveFetch(driveQ(`name='${name}' and '${folderId}' in parents and trashed=false`, 'files(id)'), { signal })).json();
+  const existing = found.files?.[0]?.id;
+  const init = await driveFetch(
+    `${DRIVE_UPLOAD}/files${existing ? '/' + existing : ''}?uploadType=resumable&fields=id`,
+    {
+      method: existing ? 'PATCH' : 'POST', signal,
+      headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': mime },
+      body: JSON.stringify(existing ? {} : { name, parents: [folderId] }),
+    });
+  const loc = init.headers.get('Location');
+  if (!loc) throw new Error('Driveのアップロード開始に失敗しました');
+  const res = await fetch(loc, { method: 'PUT', headers: { 'Content-Type': mime }, body: blob, signal });
+  if (!res.ok) throw new Error(`Driveアップロード失敗 HTTP ${res.status}`);
+}
+async function sendToDrive(r, signal, folderId) {
+  const base = `${r.capturedAt.replace(/[-:.]/g, '')}_${String(r.uuid).slice(0, 8)}`;
+  await driveUpload(`${base}.${extOf(r)}`, r.blob, r.blob.type || 'image/jpeg', folderId, signal);
+  const json = new Blob([JSON.stringify(metadataOf(r), null, 2)], { type: 'application/json' });
+  await driveUpload(`${base}.json`, json, 'application/json', folderId, signal);
+}
+
+/* ---------- キュー送信 ---------- */
 let sending = false;
 async function sendRecords(ids) {
   if (sending) return toast('送信中です');
-  if (!state.endpoint) return toast('設定タブで送信先URLを入力してください');
+  const drive = state.dest === 'drive';
+  if (!drive && !state.endpoint) return toast('設定タブで送信先URLを入力してください');
   sending = true;
-  let ok = 0, ng = 0;
+  let ok = 0, ng = 0, folderId = null;
   try {
+    if (drive) {                          // ユーザー操作直後にログイン（ポップアップ制限回避のため最初に実行）
+      try { await ensureToken(); folderId = await ensureFolder(); }
+      catch (e) { return toast('❌ ' + explainError(e), 5000); }
+    }
     const all = await dbAll();
     const targets = ids.map((id) => all.find((r) => r.id === id)).filter(Boolean);
     for (const [i, r] of targets.entries()) {
-      toast(`送信中 ${i + 1}/${targets.length}…`, 60000);
+      toast(`送信中 ${i + 1}/${targets.length}…`, 120000);
       r.status = 'sending'; await dbPut(r);
-      const ext = (r.blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
-      const fd = new FormData();
-      fd.append('image', r.blob, `${r.capturedAt.replace(/[:.]/g, '-')}.${ext}`);
-      fd.append('metadata', JSON.stringify(metadataOf(r)));
       const ctrl = new AbortController();
-      const to = setTimeout(() => ctrl.abort(), 90000);
+      const to = setTimeout(() => ctrl.abort(), 180000);
       try {
-        const res = await fetch(state.endpoint, { method: 'POST', body: fd, mode: 'cors', signal: ctrl.signal });
-        if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
-        r.status = 'sent'; r.sentAt = new Date().toISOString(); r.error = null; ok++;
+        if (drive) await sendToDrive(r, ctrl.signal, folderId); else await sendToServer(r, ctrl.signal);
+        r.status = 'sent'; r.sentAt = new Date().toISOString(); r.error = null; r.sentTo = drive ? 'drive' : 'server'; ok++;
       } catch (e) {
         r.status = 'error'; r.error = explainError(e); ng++;
       } finally { clearTimeout(to); await dbPut(r); }
     }
+    toast(`送信完了: 成功 ${ok} / 失敗 ${ng}`, 4000);
+    renderList(); updateBadge();
   } finally { sending = false; }
-  toast(`送信完了: 成功 ${ok} / 失敗 ${ng}`, 4000);
-  renderList(); updateBadge();
 }
 
 /* ================= 設定タブ ================= */
+function syncDest() {
+  $('#dest').value = state.dest;
+  $('#driveSettings').classList.toggle('hidden', state.dest !== 'drive');
+  $('#serverSettings').classList.toggle('hidden', state.dest !== 'server');
+}
+$('#dest').addEventListener('change', (e) => { state.dest = e.target.value; saveState(); syncDest(); });
+$('#driveClientId').value = state.driveClientId;
+$('#btnDriveLogin').addEventListener('click', async () => {
+  const out = $('#driveResult');
+  state.driveClientId = $('#driveClientId').value.trim(); saveState();
+  out.textContent = 'ログイン中…';
+  try {
+    await ensureToken(true);
+    const id = await ensureFolder();
+    out.textContent = '';
+    out.append(`✅ 接続OK。保存先フォルダ「${DRIVE_FOLDER_NAME}」: `,
+      Object.assign(document.createElement('a'), { href: `https://drive.google.com/drive/folders/${id}`, target: '_blank', rel: 'noopener', textContent: 'Driveで開く', style: 'color:var(--accent)' }));
+  } catch (e) { out.textContent = '❌ ' + explainError(e); }
+});
+syncDest();
+
 $('#endpoint').value = state.endpoint;
 $('#btnSaveEp').addEventListener('click', () => {
   state.endpoint = $('#endpoint').value.trim(); saveState(); toast('送信先を保存しました');
@@ -504,7 +635,7 @@ $('#btnTestEp').addEventListener('click', async () => {
     const res = await fetch(u, { mode: 'cors', signal: ctrl.signal }); clearTimeout(to);
     out.textContent = res.ok ? `✅ OK (${u})` : `⚠ HTTP ${res.status} (${u})`;
   } catch (e) {
-    state.endpoint = raw; out.textContent = '❌ ' + explainError(e);
+    out.textContent = '❌ ' + explainError(e);
   }
 });
 $('#appInfo').textContent = `v${APP_VERSION} / ${location.origin}${location.pathname}`;

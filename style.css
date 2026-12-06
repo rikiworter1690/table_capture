@@ -41,6 +41,7 @@ code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-siz
 .view.active { display: flex; flex-direction: column; }
 #view-list, #view-settings { padding: 12px; display: none; }
 #view-list.active, #view-settings.active { display: block; }
+#view-settings label { display: block; font-size: 13px; color: var(--sub); margin-top: 8px; }
 h2 { font-size: 17px; margin: 14px 0 8px; }
 h3 { font-size: 15px; margin: 0 0 6px; }
 .hint { color: var(--sub); font-size: 13px; margin: 6px 0; }
