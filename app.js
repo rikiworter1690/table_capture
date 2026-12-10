@@ -1,6 +1,6 @@
 'use strict';
 /* ビリヤード配置撮影 PWA */
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.1.1';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const D2R = Math.PI / 180;
@@ -240,22 +240,30 @@ function camMsg(msg) {
   const m = $('#camMsg');
   m.textContent = msg || ''; m.classList.toggle('hidden', !msg);
 }
-async function startCamera() {
-  if (stream) return;
+let starting = null;
+function startCamera() {
+  if (stream) return Promise.resolve();
+  return (starting ||= doStartCamera().finally(() => { starting = null; }));   // 多重起動を防ぐ
+}
+async function doStartCamera() {
   if (!navigator.mediaDevices?.getUserMedia) {
     camMsg('この環境ではライブカメラを使えません（HTTPS必須）。左下の「標準カメラ」で撮影できます。');
     return;
   }
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
+    const s = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 3072 } },
     });
+    if (!$('#view-camera').classList.contains('active')) { s.getTracks().forEach((t) => t.stop()); return; }  // 起動待ち中にタブ移動
+    stream = s;
     const v = $('#video');
-    v.srcObject = stream;
+    v.srcObject = s;
     await v.play().catch(() => {});
-    const track = stream.getVideoTracks()[0];
-    imageCapture = ('ImageCapture' in window) ? new ImageCapture(track) : null;
+    const track = s.getVideoTracks()[0];
+    track.addEventListener('ended', () => { if (stream === s) { stopCamera(); camMsg('カメラが停止しました。タブを切り替えて再起動してください'); } });
+    imageCapture = null;
+    try { imageCapture = ('ImageCapture' in window) ? new ImageCapture(track) : null; } catch { imageCapture = null; }
     camMsg('');
   } catch (e) {
     stream = null;
@@ -272,37 +280,58 @@ document.addEventListener('visibilitychange', () => {
   document.hidden ? stopCamera() : startCamera();
 });
 
+const withTimeout = (p, ms, label) =>
+  Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + 'がタイムアウト')), ms))]);
+
 async function grabFrame() {
   const v = $('#video');
-  // 1) ImageCapture.takePhoto（センサー最大解像度）
+  const reasons = [];
+  // 1) ImageCapture.takePhoto（センサー最大解像度 → だめなら引数なし）
   if (state.useTakePhoto && imageCapture) {
-    try {
+    const track = stream?.getVideoTracks()[0];
+    if (track && track.readyState === 'live') {
       let opts;
       try {
         const caps = await imageCapture.getPhotoCapabilities();
         if (caps.imageWidth?.max && caps.imageHeight?.max) opts = { imageWidth: caps.imageWidth.max, imageHeight: caps.imageHeight.max };
       } catch {}
-      const blob = await imageCapture.takePhoto(opts);
-      return { blob, method: 'takePhoto' };
-    } catch (e) { console.warn('takePhoto failed, fallback to canvas', e); }
+      for (const o of opts ? [opts, undefined] : [undefined]) {
+        try {
+          const blob = await withTimeout(imageCapture.takePhoto(o), 8000, 'takePhoto');
+          if (blob && blob.size > 0) return { blob, method: 'takePhoto' };
+          reasons.push('takePhoto:空の画像');
+        } catch (e) { reasons.push(`takePhoto:${e.name || ''} ${e.message || ''}`.trim()); console.warn('takePhoto failed', e); }
+      }
+    } else reasons.push('トラックが終了しています');
   }
-  // 2) video フレームを canvas に描画
-  const c = document.createElement('canvas');
-  c.width = v.videoWidth; c.height = v.videoHeight;
-  c.getContext('2d').drawImage(v, 0, 0);
-  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.95));
-  return { blob, method: 'canvas' };
+  // 2) video フレームを canvas に描画（失敗時は縮小して再試行）
+  if (!v.videoWidth || !v.videoHeight) throw new Error('映像サイズを取得できません。カメラを再起動してください');
+  for (const scale of [1, 0.5]) {
+    try {
+      const c = document.createElement('canvas');
+      c.width = Math.round(v.videoWidth * scale); c.height = Math.round(v.videoHeight * scale);
+      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.95));
+      if (blob) return { blob, method: scale === 1 ? 'canvas' : 'canvas-half' };
+      reasons.push(`canvas(${c.width}x${c.height}):toBlobがnull`);
+    } catch (e) { reasons.push(`canvas:${e.name} ${e.message}`); }
+  }
+  throw new Error(reasons.join(' / ') || '画像を取得できませんでした');
 }
+let shooting = false;
 async function onShutter() {
+  if (shooting) return;
   if (!stream) { toast('カメラが起動していません'); return; }
+  shooting = true;
   $('#flash').classList.remove('on'); void $('#flash').offsetWidth; $('#flash').classList.add('on');
   navigator.vibrate?.(30);
   const snap = orient ? { ...orient } : null;                  // シャッター瞬間の傾きを固定
-  try {
-    const { blob, method } = await grabFrame();
-    if (!blob) throw new Error('画像を取得できませんでした');
-    await saveShot(blob, { method, orientation: snap });
-  } catch (e) { toast('撮影失敗: ' + e.message, 4000); }
+  let frame;
+  try { frame = await grabFrame(); }
+  catch (e) { console.error(e); toast('撮影失敗（取得）: ' + e.message, 8000); shooting = false; return; }
+  try { await saveShot(frame.blob, { method: frame.method, orientation: snap }); }
+  catch (e) { console.error(e); toast(`撮影失敗（保存）: ${e.name} ${e.message}`, 8000); }
+  finally { shooting = false; }
 }
 $('#btnShutter').addEventListener('click', onShutter);
 $('#fileInput').addEventListener('change', async (e) => {
