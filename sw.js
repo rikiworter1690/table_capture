@@ -1,7 +1,7 @@
 /* Service Worker: アプリシェルをキャッシュしてオフライン起動を可能にする。
    すべて相対パスなので GitHub Pages のサブパス (/repo-name/) でも動作する。
    ファイルを更新したら CACHE のバージョンを上げること。 */
-const CACHE = 'billiard-capture-v3';
+const CACHE = 'billiard-capture-v4';
 const ASSETS = [
   './',
   './index.html',

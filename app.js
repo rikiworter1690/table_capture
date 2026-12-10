@@ -1,6 +1,6 @@
 'use strict';
 /* ビリヤード配置撮影 PWA */
-const APP_VERSION = '1.1.1';
+const APP_VERSION = '1.1.2';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const D2R = Math.PI / 180;
@@ -283,9 +283,24 @@ document.addEventListener('visibilitychange', () => {
 const withTimeout = (p, ms, label) =>
   Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + 'がタイムアウト')), ms))]);
 
-async function grabFrame() {
+/** シャッター瞬間の映像フレームを即座に確保する（takePhoto がカメラを再設定する前に行う） */
+function snapshotVideo(scale = 1) {
   const v = $('#video');
+  if (!v.videoWidth || !v.videoHeight) return Promise.resolve(null);
+  try {
+    const c = document.createElement('canvas');
+    c.width = Math.round(v.videoWidth * scale); c.height = Math.round(v.videoHeight * scale);
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);          // 描画は同期で完了
+    return new Promise((r) => c.toBlob(r, 'image/jpeg', 0.95));
+  } catch { return Promise.resolve(null); }
+}
+async function grabFrame() {
   const reasons = [];
+  // 0) まず映像フレームを確保（高解像度撮影が失敗しても、この画像で保存できる）
+  let snap = await snapshotVideo(1);
+  if (!snap) snap = await snapshotVideo(0.5);
+  const snapMethod = snap ? 'canvas' : null;
+
   // 1) ImageCapture.takePhoto（センサー最大解像度 → だめなら引数なし）
   if (state.useTakePhoto && imageCapture) {
     const track = stream?.getVideoTracks()[0];
@@ -297,26 +312,19 @@ async function grabFrame() {
       } catch {}
       for (const o of opts ? [opts, undefined] : [undefined]) {
         try {
-          const blob = await withTimeout(imageCapture.takePhoto(o), 8000, 'takePhoto');
+          const blob = await withTimeout(imageCapture.takePhoto(o), 6000, 'takePhoto');
           if (blob && blob.size > 0) return { blob, method: 'takePhoto' };
           reasons.push('takePhoto:空の画像');
-        } catch (e) { reasons.push(`takePhoto:${e.name || ''} ${e.message || ''}`.trim()); console.warn('takePhoto failed', e); }
+        } catch (e) {
+          reasons.push(`takePhoto:${e.name || ''} ${e.message || ''}`.trim()); console.warn('takePhoto failed', e);
+          if (/タイムアウト/.test(e.message)) break;          // 応答なしなら再試行しない
+        }
       }
     } else reasons.push('トラックが終了しています');
   }
-  // 2) video フレームを canvas に描画（失敗時は縮小して再試行）
-  if (!v.videoWidth || !v.videoHeight) throw new Error('映像サイズを取得できません。カメラを再起動してください');
-  for (const scale of [1, 0.5]) {
-    try {
-      const c = document.createElement('canvas');
-      c.width = Math.round(v.videoWidth * scale); c.height = Math.round(v.videoHeight * scale);
-      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
-      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.95));
-      if (blob) return { blob, method: scale === 1 ? 'canvas' : 'canvas-half' };
-      reasons.push(`canvas(${c.width}x${c.height}):toBlobがnull`);
-    } catch (e) { reasons.push(`canvas:${e.name} ${e.message}`); }
-  }
-  throw new Error(reasons.join(' / ') || '画像を取得できませんでした');
+  // 2) 確保済みのフレームで保存
+  if (snap) return { blob: snap, method: snapMethod, fallbackReason: reasons.join(' / ') || null };
+  throw new Error([...reasons, '映像フレームを取得できませんでした（カメラを再起動してください）'].join(' / '));
 }
 let shooting = false;
 async function onShutter() {
@@ -329,7 +337,10 @@ async function onShutter() {
   let frame;
   try { frame = await grabFrame(); }
   catch (e) { console.error(e); toast('撮影失敗（取得）: ' + e.message, 8000); shooting = false; return; }
-  try { await saveShot(frame.blob, { method: frame.method, orientation: snap }); }
+  try {
+    await saveShot(frame.blob, { method: frame.method, orientation: snap, fallbackReason: frame.fallbackReason });
+    if (frame.fallbackReason) toast(`保存しました（高解像度撮影に失敗したため映像フレームで保存: ${frame.fallbackReason}）`, 8000);
+  }
   catch (e) { console.error(e); toast(`撮影失敗（保存）: ${e.name} ${e.message}`, 8000); }
   finally { shooting = false; }
 }
@@ -353,7 +364,7 @@ async function makeThumb(blob) {
   out.thumb = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.7));
   return out;
 }
-async function saveShot(blob, { method, orientation }) {
+async function saveShot(blob, { method, orientation, fallbackReason = null }) {
   const th = await makeThumb(blob).catch(() => ({ thumb: null, width: null, height: null }));
   const tags = $('#tags').value.split(/[,、]/).map((s) => s.trim()).filter(Boolean);
   const g = state.guide;
@@ -369,7 +380,7 @@ async function saveShot(blob, { method, orientation }) {
       note: 'x,y は撮影プレビュー表示領域に対する割合。takePhoto時はプレビューと画角が異なる場合あり',
     },
     note: $('#note').value.trim(),
-    tags, method,
+    tags, method, fallbackReason,
     status: 'pending', error: null, sentAt: null,
     userAgent: navigator.userAgent, appVersion: APP_VERSION,
   };
@@ -488,8 +499,8 @@ function explainError(e) {
   return e.message;
 }
 function metadataOf(r) {
-  const { id, uuid, capturedAt, orientation, guide, note, tags, frame, method, userAgent, appVersion } = r;
-  return { id, uuid, capturedAt, orientation, guide, note, tags, frame, method, userAgent, appVersion, mime: r.blob.type, size: r.blob.size, sentAt: new Date().toISOString() };
+  const { id, uuid, capturedAt, orientation, guide, note, tags, frame, method, fallbackReason, userAgent, appVersion } = r;
+  return { id, uuid, capturedAt, orientation, guide, note, tags, frame, method, fallbackReason, userAgent, appVersion, mime: r.blob.type, size: r.blob.size, sentAt: new Date().toISOString() };
 }
 const extOf = (r) => (r.blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
 
